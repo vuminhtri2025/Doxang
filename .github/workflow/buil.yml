@@ -1,1 +1,135 @@
+name: Build FuelMate APK
+
+# Cách dùng:
+# 1) Đưa file FuelMate.zip (gói mã nguồn) vào THƯ MỤC GỐC của repo, cùng với file này
+#    (.github/workflows/build.yml).
+# 2) Push lên nhánh main/master -> workflow tự giải nén, build và ký APK.
+# 3) Tải APK ở tab Actions -> Artifacts, hoặc ở mục Releases.
+#    Ảnh giao diện app nằm ở artifact "FuelMate-Screenshots" (và trong Releases).
+# Nếu repo không có file .zip nhưng có sẵn mã nguồn (settings.gradle.kts) thì build trực tiếp.
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Thông tin keystore (khớp với app/keystore/fuelmate-release.jks trong gói mã nguồn).
+  # Luôn dùng ĐÚNG keystore này cho mọi lần build để có thể cập nhật (update) app.
+  KEYSTORE_PASSWORD: fuelmate2026
+  KEY_ALIAS: fuelmate
+  KEY_PASSWORD: fuelmate2026
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Giải nén mã nguồn
+        run: |
+          set -e
+          ZIP_FILE=$(find . -maxdepth 1 -type f -name "*.zip" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Tìm thấy: $ZIP_FILE"
+            rm -rf src_build
+            mkdir -p src_build
+            unzip -q -o "$ZIP_FILE" -d src_build
+            SETTINGS=$(find src_build -name "settings.gradle.kts" -not -path "*/__MACOSX/*" | head -n 1)
+          else
+            echo "Không có file zip, dùng mã nguồn trong repo"
+            SETTINGS=$(find . -maxdepth 2 -name "settings.gradle.kts" | head -n 1)
+          fi
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Không tìm thấy settings.gradle.kts"
+            exit 1
+          fi
+          PROJECT_DIR=$(cd "$(dirname "$SETTINGS")" && pwd)
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project dir: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR" "$PROJECT_DIR/app/keystore"
+
+      - name: Kiểm tra cấu trúc dự án
+        run: |
+          set -e
+          cd "$PROJECT_DIR"
+          for f in settings.gradle.kts build.gradle.kts gradle.properties app/build.gradle.kts \
+                   app/src/main/AndroidManifest.xml app/keystore/fuelmate-release.jks; do
+            if [ ! -f "$f" ]; then echo "::error::Thiếu file: $f"; exit 1; fi
+          done
+          echo "Cấu trúc hợp lệ."
+
+      - name: Cài JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cài Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Chấp nhận license Android SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build APK release (đã ký)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle assembleRelease --stacktrace --no-daemon
+
+      - name: Đổi tên APK
+        run: |
+          set -e
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk/release" -name "*.apk" | head -n 1)
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$APK" "$GITHUB_WORKSPACE/dist/FuelMate-v${{ github.run_number }}.apk"
+          ls -la "$GITHUB_WORKSPACE/dist"
+
+      - name: Chụp ảnh giao diện app
+        # Không làm hỏng build nếu bước chụp ảnh lỗi
+        continue-on-error: true
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: gradle testDebugUnitTest --stacktrace --no-daemon
+
+      - name: Gom ảnh giao diện
+        if: always()
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/dist/screens"
+          cp "$PROJECT_DIR"/app/build/screenshots/*.png "$GITHUB_WORKSPACE/dist/screens/" || echo "Không có ảnh"
+          ls -la "$GITHUB_WORKSPACE/dist/screens"
+
+      - name: Xác minh chữ ký APK
+        continue-on-error: true
+        run: |
+          keytool -printcert -jarfile "$GITHUB_WORKSPACE/dist/FuelMate-v${{ github.run_number }}.apk" | head -n 12
+
+      - name: Upload APK (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: FuelMate-APK
+          path: dist/*.apk
+
+      - name: Upload ảnh giao diện (Artifacts)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FuelMate-Screenshots
+          path: dist/screens/*.png
+          if-no-files-found: warn
+
+      - name: Tạo Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: FuelMate build ${{ github.run_number }}
+          files: |
+            dist/*.apk
+            dist/screens/*.png
 
